@@ -1,13 +1,15 @@
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import mean
 
 import qtawesome as qta
+import serial
+from serial.tools import list_ports
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPainter, QIcon
-
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -27,7 +29,6 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QHeaderView,
 )
-
 from PySide6.QtCharts import (
     QChart,
     QChartView,
@@ -44,12 +45,12 @@ from config import (
 )
 
 from services.google_sheets import (
-    load_environment_data
+    load_environment_data,
 )
 
 
 # ============================================================
-# FILE PATHS
+# APPLICATION SETTINGS
 # ============================================================
 
 APP_DIR = Path(__file__).resolve().parent
@@ -60,6 +61,17 @@ SAMPLE_FILE = (
     / "sample_data.csv"
 )
 
+APP_VERSION = "v0.5 USB"
+
+BAUD_RATE = 115200
+
+# If a sensor normally records every 15 minutes,
+# no new reading for 45 minutes is considered stale.
+STALE_AFTER_MINUTES = max(
+    DEFAULT_INTERVAL_MINUTES * 3,
+    45,
+)
+
 
 # ============================================================
 # SAFE ICON
@@ -67,33 +79,27 @@ SAMPLE_FILE = (
 
 def safe_icon(
     icon_name,
-    color="#173D32"
+    color="#173D32",
 ):
-    """
-    Prevents an invalid QtAwesome icon from crashing the app.
-    """
 
     try:
+
         return qta.icon(
             icon_name,
-            color=color
+            color=color,
         )
 
-    except Exception as error:
+    except Exception:
 
-        print(
-            f"Icon warning: {icon_name}",
-            error
-        )
-
-        # Fallback icon
         try:
+
             return qta.icon(
                 "fa5s.circle",
-                color=color
+                color=color,
             )
 
         except Exception:
+
             return QIcon()
 
 
@@ -101,54 +107,129 @@ def safe_icon(
 # DATA HELPERS
 # ============================================================
 
-def get_numeric_values(
+def parse_timestamp(
+    value,
+):
+
+    if isinstance(
+        value,
+        datetime,
+    ):
+
+        return value
+
+    if value is None:
+
+        return None
+
+    text = str(
+        value
+    ).strip()
+
+    if not text:
+
+        return None
+
+    formats = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+    ]
+
+    for fmt in formats:
+
+        try:
+
+            return datetime.strptime(
+                text,
+                fmt,
+            )
+
+        except ValueError:
+
+            pass
+
+    try:
+
+        return datetime.fromisoformat(
+            text
+        )
+
+    except Exception:
+
+        return None
+
+
+def latest_value(
     rows,
-    key
+    key,
+):
+
+    for row in reversed(
+        rows
+    ):
+
+        value = row.get(
+            key
+        )
+
+        if value not in (
+            None,
+            "",
+        ):
+
+            return value
+
+    return None
+
+
+def numeric_values(
+    rows,
+    key,
 ):
 
     values = []
 
     for row in rows:
 
-        value = row.get(key)
+        value = row.get(
+            key
+        )
 
-        if isinstance(
-            value,
-            (int, float)
+        if value in (
+            None,
+            "",
         ):
+
+            continue
+
+        try:
 
             values.append(
-                float(value)
+                float(
+                    value
+                )
             )
 
+        except Exception:
+
+            pass
+
     return values
-
-
-def latest_value(
-    rows,
-    key
-):
-
-    for row in reversed(rows):
-
-        value = row.get(key)
-
-        if value not in (
-            None,
-            ""
-        ):
-            return value
-
-    return None
 
 
 def format_number(
     value,
     suffix="",
-    decimals=1
+    decimals=1,
 ):
 
-    if value is None:
+    if value in (
+        None,
+        "",
+    ):
+
         return "--"
 
     try:
@@ -159,14 +240,462 @@ def format_number(
         )
 
     except Exception:
+
         return "--"
+
+
+def latest_timestamp(
+    rows,
+):
+
+    timestamps = []
+
+    for row in rows:
+
+        timestamp = parse_timestamp(
+            row.get(
+                "timestamp"
+            )
+        )
+
+        if timestamp is not None:
+
+            timestamps.append(
+                timestamp
+            )
+
+    if not timestamps:
+
+        return None
+
+    return max(
+        timestamps
+    )
+
+
+def format_timestamp(
+    value,
+):
+
+    timestamp = parse_timestamp(
+        value
+    )
+
+    if timestamp is None:
+
+        return "--"
+
+    return timestamp.strftime(
+        "%Y-%m-%d %I:%M %p"
+    )
+
+
+def filter_rows(
+    rows,
+    selected_range,
+):
+    """
+    Uses the actual current computer date.
+
+    Old records are not treated as Today simply because
+    they are the newest records in the spreadsheet.
+    """
+
+    now = datetime.now()
+
+    if selected_range == "Today":
+
+        filtered = []
+
+        for row in rows:
+
+            timestamp = parse_timestamp(
+                row.get(
+                    "timestamp"
+                )
+            )
+
+            if (
+                timestamp is not None
+                and
+                timestamp.date()
+                == now.date()
+            ):
+
+                filtered.append(
+                    row
+                )
+
+        return filtered
+
+
+    if selected_range == "Last 7 Days":
+
+        start_time = (
+            now
+            - timedelta(
+                days=7
+            )
+        )
+
+
+    elif selected_range == "Last 30 Days":
+
+        start_time = (
+            now
+            - timedelta(
+                days=30
+            )
+        )
+
+
+    else:
+
+        return list(
+            rows
+        )
+
+
+    filtered = []
+
+    for row in rows:
+
+        timestamp = parse_timestamp(
+            row.get(
+                "timestamp"
+            )
+        )
+
+        if timestamp is None:
+
+            continue
+
+        if (
+            start_time
+            <= timestamp
+            <= now
+        ):
+
+            filtered.append(
+                row
+            )
+
+    return filtered
+
+
+def sensor_status(
+    rows,
+):
+
+    timestamp = latest_timestamp(
+        rows
+    )
+
+    if timestamp is None:
+
+        return (
+            False,
+            "NO SENSOR DATA",
+            "No valid sensor records found.",
+            None,
+        )
+
+    age_minutes = (
+        datetime.now()
+        - timestamp
+    ).total_seconds() / 60.0
+
+    age_minutes = max(
+        0,
+        age_minutes,
+    )
+
+    online = (
+        age_minutes
+        <= STALE_AFTER_MINUTES
+    )
+
+    if online:
+
+        return (
+            True,
+            "SENSOR ONLINE",
+            "Recent sensor data is available.",
+            timestamp,
+        )
+
+    if age_minutes >= 1440:
+
+        detail = (
+            f"Last reading was about "
+            f"{age_minutes / 1440:.1f} day(s) ago."
+        )
+
+    else:
+
+        detail = (
+            f"Last reading was about "
+            f"{age_minutes:.0f} minute(s) ago."
+        )
+
+    return (
+        False,
+        "SENSOR OFFLINE / DATA STALE",
+        detail,
+        timestamp,
+    )
+
+
+# ============================================================
+# USB / SERIAL HELPERS
+# ============================================================
+
+def get_serial_ports():
+
+    ports = []
+
+    for port in list_ports.comports():
+
+        ports.append(
+            {
+                "device":
+                    port.device,
+
+                "description":
+                    (
+                        port.description
+                        or
+                        "Serial Device"
+                    ),
+            }
+        )
+
+    return ports
+
+
+def configure_esp32_over_usb(
+    port_name,
+    wifi_name,
+    wifi_password,
+    interval_minutes,
+):
+
+    if not port_name:
+
+        return (
+            False,
+            "No COM port selected.",
+        )
+
+    if not wifi_name.strip():
+
+        return (
+            False,
+            "Wi-Fi name cannot be empty.",
+        )
+
+    if not (
+        1
+        <= interval_minutes
+        <= 1440
+    ):
+
+        return (
+            False,
+            "Interval must be between "
+            "1 and 1440 minutes.",
+        )
+
+    connection = None
+
+    try:
+
+        connection = serial.Serial(
+            port=port_name,
+            baudrate=BAUD_RATE,
+            timeout=0.25,
+            write_timeout=2,
+        )
+
+        # Many ESP32 boards reset when serial opens.
+        time.sleep(
+            2.0
+        )
+
+        connection.reset_input_buffer()
+
+        connection.reset_output_buffer()
+
+
+        commands = [
+            "CONFIG_BEGIN",
+            f"SSID={wifi_name}",
+            f"PASSWORD={wifi_password}",
+            f"INTERVAL={interval_minutes}",
+            "CONFIG_SAVE",
+        ]
+
+
+        responses = []
+
+
+        for command in commands:
+
+            connection.write(
+                (
+                    command
+                    + "\n"
+                ).encode(
+                    "utf-8"
+                )
+            )
+
+            connection.flush()
+
+
+            deadline = (
+                time.time()
+                + 1.5
+            )
+
+
+            while (
+                time.time()
+                < deadline
+            ):
+
+                if (
+                    connection.in_waiting
+                    > 0
+                ):
+
+                    response = (
+                        connection
+                        .readline()
+                        .decode(
+                            "utf-8",
+                            errors="ignore",
+                        )
+                        .strip()
+                    )
+
+
+                    if not response:
+
+                        continue
+
+
+                    responses.append(
+                        response
+                    )
+
+
+                    if response.startswith(
+                        "CONFIG_ERROR"
+                    ):
+
+                        return (
+                            False,
+                            response,
+                        )
+
+
+                    if response == "CONFIG_SAVED":
+
+                        return (
+                            True,
+                            "Configuration saved successfully.\n\n"
+                            "The ESP32 is restarting and will "
+                            "use the new settings.",
+                        )
+
+                else:
+
+                    time.sleep(
+                        0.05
+                    )
+
+
+        expected = {
+            "CONFIG_READY",
+            "SSID_OK",
+            "PASSWORD_OK",
+            "INTERVAL_OK",
+        }
+
+
+        if expected.issubset(
+            set(
+                responses
+            )
+        ):
+
+            return (
+                True,
+                "Configuration commands were accepted.\n\n"
+                "The ESP32 should restart using "
+                "the new settings.",
+            )
+
+
+        response_text = (
+            "\n".join(
+                responses
+            )
+            if responses
+            else
+            "No response received."
+        )
+
+
+        return (
+            False,
+            "The ESP32 did not confirm "
+            "the configuration.\n\n"
+            + response_text,
+        )
+
+
+    except serial.SerialException as error:
+
+        return (
+            False,
+            "Could not communicate with "
+            "the ESP32.\n\n"
+            f"{error}\n\n"
+            "Make sure the correct COM port is selected "
+            "and Arduino Serial Monitor is closed.",
+        )
+
+
+    except Exception as error:
+
+        return (
+            False,
+            str(
+                error
+            ),
+        )
+
+
+    finally:
+
+        if (
+            connection is not None
+            and
+            connection.is_open
+        ):
+
+            connection.close()
 
 
 # ============================================================
 # SENSOR CARD
 # ============================================================
 
-class SensorCard(QFrame):
+class SensorCard(
+    QFrame
+):
 
     def __init__(
         self,
@@ -174,7 +703,7 @@ class SensorCard(QFrame):
         title,
         value,
         subtitle,
-        icon_color
+        icon_color,
     ):
 
         super().__init__()
@@ -183,51 +712,71 @@ class SensorCard(QFrame):
             "SensorCard"
         )
 
-        layout = QVBoxLayout(self)
+        layout = QVBoxLayout(
+            self
+        )
 
         layout.setContentsMargins(
             20,
             18,
             20,
-            18
+            18,
         )
 
-        layout.setSpacing(8)
+        layout.setSpacing(
+            8
+        )
 
-        # Header
+
         header = QHBoxLayout()
+
 
         icon = QLabel()
 
         icon.setPixmap(
             safe_icon(
                 icon_name,
-                color=icon_color
+                color=icon_color,
             ).pixmap(
                 30,
-                30
+                30,
             )
         )
 
-        title_label = QLabel(title)
+
+        title_label = QLabel(
+            title
+        )
 
         title_label.setObjectName(
             "CardTitle"
         )
 
-        header.addWidget(icon)
-        header.addSpacing(8)
-        header.addWidget(title_label)
+
+        header.addWidget(
+            icon
+        )
+
+        header.addSpacing(
+            8
+        )
+
+        header.addWidget(
+            title_label
+        )
+
         header.addStretch()
 
-        # Main value
-        self.value_label = QLabel(value)
 
-        self.value_label.setObjectName(
+        value_label = QLabel(
+            value
+        )
+
+        value_label.setObjectName(
             "CardValue"
         )
 
-        # Subtitle
+
         subtitle_label = QLabel(
             subtitle
         )
@@ -236,11 +785,19 @@ class SensorCard(QFrame):
             "MutedText"
         )
 
-        layout.addLayout(header)
-        layout.addSpacing(5)
-        layout.addWidget(
-            self.value_label
+
+        layout.addLayout(
+            header
         )
+
+        layout.addSpacing(
+            5
+        )
+
+        layout.addWidget(
+            value_label
+        )
+
         layout.addWidget(
             subtitle_label
         )
@@ -250,13 +807,15 @@ class SensorCard(QFrame):
 # STAT CARD
 # ============================================================
 
-class StatCard(QFrame):
+class StatCard(
+    QFrame
+):
 
     def __init__(
         self,
         title,
         value,
-        subtitle=""
+        subtitle="",
     ):
 
         super().__init__()
@@ -265,26 +824,36 @@ class StatCard(QFrame):
             "StatCard"
         )
 
-        layout = QVBoxLayout(self)
+
+        layout = QVBoxLayout(
+            self
+        )
 
         layout.setContentsMargins(
             18,
             15,
             18,
-            15
+            15,
         )
 
-        title_label = QLabel(title)
+
+        title_label = QLabel(
+            title
+        )
 
         title_label.setObjectName(
             "MutedText"
         )
 
-        value_label = QLabel(value)
+
+        value_label = QLabel(
+            value
+        )
 
         value_label.setObjectName(
             "StatValue"
         )
+
 
         subtitle_label = QLabel(
             subtitle
@@ -293,6 +862,7 @@ class StatCard(QFrame):
         subtitle_label.setObjectName(
             "SmallText"
         )
+
 
         layout.addWidget(
             title_label
@@ -308,7 +878,7 @@ class StatCard(QFrame):
 
 
 # ============================================================
-# BAR GRAPH
+# TEMPERATURE BAR GRAPH
 # ============================================================
 
 class TemperatureBarChart(
@@ -317,48 +887,62 @@ class TemperatureBarChart(
 
     def __init__(
         self,
-        rows
+        rows,
     ):
 
-        indoor = get_numeric_values(
+        indoor = numeric_values(
             rows,
-            "indoor_temperature"
+            "indoor_temperature",
         )
 
-        outdoor = get_numeric_values(
+        outdoor = numeric_values(
             rows,
-            "outdoor_temperature"
+            "outdoor_temperature",
         )
+
 
         indoor_values = [
-            min(indoor)
+            min(
+                indoor
+            )
             if indoor
             else 0,
 
-            mean(indoor)
+            mean(
+                indoor
+            )
             if indoor
             else 0,
 
-            max(indoor)
+            max(
+                indoor
+            )
             if indoor
             else 0,
         ]
+
 
         outdoor_values = [
-            min(outdoor)
+            min(
+                outdoor
+            )
             if outdoor
             else 0,
 
-            mean(outdoor)
+            mean(
+                outdoor
+            )
             if outdoor
             else 0,
 
-            max(outdoor)
+            max(
+                outdoor
+            )
             if outdoor
             else 0,
         ]
 
-        # Indoor bars
+
         indoor_set = QBarSet(
             "Indoor"
         )
@@ -367,7 +951,7 @@ class TemperatureBarChart(
             indoor_values
         )
 
-        # Outdoor bars
+
         outdoor_set = QBarSet(
             "Outdoor"
         )
@@ -375,6 +959,7 @@ class TemperatureBarChart(
         outdoor_set.append(
             outdoor_values
         )
+
 
         series = QBarSeries()
 
@@ -385,6 +970,7 @@ class TemperatureBarChart(
         series.append(
             outdoor_set
         )
+
 
         chart = QChart()
 
@@ -400,54 +986,55 @@ class TemperatureBarChart(
             QChart.SeriesAnimations
         )
 
-        # X axis
-        categories = [
-            "Minimum",
-            "Average",
-            "Maximum"
-        ]
 
         axis_x = QBarCategoryAxis()
 
         axis_x.append(
-            categories
+            [
+                "Minimum",
+                "Average",
+                "Maximum",
+            ]
         )
 
         chart.addAxis(
             axis_x,
-            Qt.AlignBottom
+            Qt.AlignBottom,
         )
 
         series.attachAxis(
             axis_x
         )
 
-        # Y axis
+
         maximum = max(
             indoor_values
             + outdoor_values
             + [30]
         )
 
+
         axis_y = QValueAxis()
 
         axis_y.setRange(
             0,
-            maximum + 5
+            maximum + 5,
         )
 
         axis_y.setTitleText(
             "Temperature (°C)"
         )
 
+
         chart.addAxis(
             axis_y,
-            Qt.AlignLeft
+            Qt.AlignLeft,
         )
 
         series.attachAxis(
             axis_y
         )
+
 
         chart.legend().setVisible(
             True
@@ -456,6 +1043,7 @@ class TemperatureBarChart(
         chart.legend().setAlignment(
             Qt.AlignBottom
         )
+
 
         super().__init__(
             chart
@@ -479,10 +1067,11 @@ class EnvironmentalMonitor(
 ):
 
     def __init__(
-        self
+        self,
     ):
 
         super().__init__()
+
 
         self.setWindowTitle(
             "Environmental Monitoring System"
@@ -490,13 +1079,21 @@ class EnvironmentalMonitor(
 
         self.resize(
             1320,
-            820
+            820,
         )
 
         self.setMinimumSize(
             1050,
-            650
+            650,
         )
+
+
+        self.rows = []
+
+        self.data_source = ""
+
+        self.data_message = ""
+
 
         self.load_data()
 
@@ -510,17 +1107,33 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def load_data(
-        self
+        self,
     ):
 
-        (
-            self.rows,
-            self.data_source,
-            self.data_message
+        try:
 
-        ) = load_environment_data(
-            SAMPLE_FILE
-        )
+            (
+                self.rows,
+                self.data_source,
+                self.data_message,
+
+            ) = load_environment_data(
+                SAMPLE_FILE
+            )
+
+
+        except Exception as error:
+
+            self.rows = []
+
+            self.data_source = (
+                "Unavailable"
+            )
+
+            self.data_message = (
+                "Could not load environmental data: "
+                f"{error}"
+            )
 
 
     # ========================================================
@@ -528,10 +1141,11 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def build_ui(
-        self
+        self,
     ):
 
         root = QWidget()
+
 
         root_layout = QHBoxLayout(
             root
@@ -541,20 +1155,21 @@ class EnvironmentalMonitor(
             0,
             0,
             0,
-            0
+            0,
         )
 
         root_layout.setSpacing(
             0
         )
 
-        # Sidebar
+
         root_layout.addWidget(
             self.create_sidebar()
         )
 
-        # Right side
+
         right = QWidget()
+
 
         right_layout = QVBoxLayout(
             right
@@ -564,16 +1179,17 @@ class EnvironmentalMonitor(
             28,
             20,
             28,
-            24
+            24,
         )
 
-        # ====================================================
+
         # HEADER
-        # ====================================================
 
         header = QHBoxLayout()
 
+
         location_area = QVBoxLayout()
+
 
         site = QLabel(
             SITE_NAME
@@ -583,6 +1199,7 @@ class EnvironmentalMonitor(
             "SiteName"
         )
 
+
         location = QLabel(
             SITE_LOCATION
         )
@@ -590,6 +1207,7 @@ class EnvironmentalMonitor(
         location.setObjectName(
             "MutedText"
         )
+
 
         location_area.addWidget(
             site
@@ -599,11 +1217,13 @@ class EnvironmentalMonitor(
             location
         )
 
+
         header.addLayout(
             location_area
         )
 
         header.addStretch()
+
 
         self.clock_label = QLabel()
 
@@ -615,9 +1235,11 @@ class EnvironmentalMonitor(
             Qt.AlignRight
         )
 
+
         header.addWidget(
             self.clock_label
         )
+
 
         right_layout.addLayout(
             header
@@ -627,11 +1249,11 @@ class EnvironmentalMonitor(
             10
         )
 
-        # ====================================================
+
         # PAGES
-        # ====================================================
 
         self.pages = QStackedWidget()
+
 
         self.pages.addWidget(
             self.create_dashboard()
@@ -653,18 +1275,22 @@ class EnvironmentalMonitor(
             self.create_device_setup()
         )
 
+
         right_layout.addWidget(
             self.pages
         )
 
+
         root_layout.addWidget(
             right,
-            1
+            1,
         )
+
 
         self.setCentralWidget(
             root
         )
+
 
         self.apply_style()
 
@@ -674,7 +1300,7 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def create_sidebar(
-        self
+        self,
     ):
 
         sidebar = QFrame()
@@ -687,6 +1313,7 @@ class EnvironmentalMonitor(
             225
         )
 
+
         layout = QVBoxLayout(
             sidebar
         )
@@ -695,23 +1322,25 @@ class EnvironmentalMonitor(
             18,
             24,
             18,
-            20
+            20,
         )
 
-        # Logo
+
         logo_row = QHBoxLayout()
+
 
         logo = QLabel()
 
         logo.setPixmap(
             safe_icon(
                 "fa5s.leaf",
-                color="white"
+                color="white",
             ).pixmap(
                 32,
-                32
+                32,
             )
         )
+
 
         title = QLabel(
             "ENVIRONMENT\nMONITOR"
@@ -721,6 +1350,7 @@ class EnvironmentalMonitor(
             "SidebarTitle"
         )
 
+
         logo_row.addWidget(
             logo
         )
@@ -728,6 +1358,7 @@ class EnvironmentalMonitor(
         logo_row.addWidget(
             title
         )
+
 
         layout.addLayout(
             logo_row
@@ -737,36 +1368,37 @@ class EnvironmentalMonitor(
             28
         )
 
-        # Navigation
+
         navigation = [
             (
                 "fa5s.home",
-                "Dashboard"
+                "Dashboard",
             ),
             (
                 "fa5s.chart-bar",
-                "Analytics"
+                "Analytics",
             ),
             (
                 "fa5s.history",
-                "History"
+                "History",
             ),
             (
                 "fa5s.cloud-sun",
-                "Weather"
+                "Weather",
             ),
             (
-                # Safer than the unsupported USB icon
                 "fa5s.cog",
-                "Device Setup"
+                "Device Setup",
             ),
         ]
 
+
         self.buttons = []
+
 
         for index, (
             icon_name,
-            text
+            text,
         ) in enumerate(
             navigation
         ):
@@ -774,10 +1406,11 @@ class EnvironmentalMonitor(
             button = QPushButton(
                 safe_icon(
                     icon_name,
-                    color="#D7E7DF"
+                    color="#D7E7DF",
                 ),
-                text
+                text,
             )
+
 
             button.setObjectName(
                 "NavButton"
@@ -787,11 +1420,15 @@ class EnvironmentalMonitor(
                 True
             )
 
+
             button.clicked.connect(
                 lambda checked=False,
                 i=index:
-                self.change_page(i)
+                    self.change_page(
+                        i
+                    )
             )
+
 
             self.buttons.append(
                 button
@@ -801,25 +1438,30 @@ class EnvironmentalMonitor(
                 button
             )
 
+
         self.buttons[
             0
         ].setChecked(
             True
         )
 
+
         layout.addStretch()
 
+
         version = QLabel(
-            "Client Application\nPrototype v0.3"
+            f"Client Application\nPrototype {APP_VERSION}"
         )
 
         version.setObjectName(
             "SidebarText"
         )
 
+
         layout.addWidget(
             version
         )
+
 
         return sidebar
 
@@ -830,12 +1472,13 @@ class EnvironmentalMonitor(
 
     def change_page(
         self,
-        index
+        index,
     ):
 
         self.pages.setCurrentIndex(
             index
         )
+
 
         for i, button in enumerate(
             self.buttons
@@ -853,10 +1496,11 @@ class EnvironmentalMonitor(
     def page_layout(
         self,
         title,
-        description
+        description,
     ):
 
         page = QWidget()
+
 
         layout = QVBoxLayout(
             page
@@ -866,8 +1510,9 @@ class EnvironmentalMonitor(
             0,
             0,
             0,
-            0
+            0,
         )
+
 
         heading = QLabel(
             title
@@ -877,6 +1522,7 @@ class EnvironmentalMonitor(
             "PageTitle"
         )
 
+
         subtitle = QLabel(
             description
         )
@@ -884,6 +1530,7 @@ class EnvironmentalMonitor(
         subtitle.setObjectName(
             "MutedText"
         )
+
 
         layout.addWidget(
             heading
@@ -897,9 +1544,10 @@ class EnvironmentalMonitor(
             15
         )
 
+
         return (
             page,
-            layout
+            layout,
         )
 
 
@@ -908,27 +1556,38 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def create_dashboard(
-        self
+        self,
     ):
 
         (
             page,
-            layout
+            layout,
 
         ) = self.page_layout(
             "Environmental Overview",
-            "Live indoor and outdoor monitoring"
+            "Live indoor and outdoor monitoring",
         )
 
-        # ====================================================
+
+        (
+            online,
+            status_text,
+            status_detail,
+            last_time,
+
+        ) = sensor_status(
+            self.rows
+        )
+
+
         # HERO
-        # ====================================================
 
         hero = QFrame()
 
         hero.setObjectName(
             "HeroCard"
         )
+
 
         hero_layout = QHBoxLayout(
             hero
@@ -938,42 +1597,57 @@ class EnvironmentalMonitor(
             25,
             20,
             25,
-            20
+            20,
         )
+
 
         weather_icon = QLabel()
 
         weather_icon.setPixmap(
             safe_icon(
                 "fa5s.cloud-sun",
-                color="#DB8D2B"
+                color="#DB8D2B",
             ).pixmap(
                 60,
-                60
+                60,
             )
         )
+
 
         hero_layout.addWidget(
             weather_icon
         )
 
+
         text = QVBoxLayout()
 
+
         title = QLabel(
-            "Outdoor Conditions Now"
+            (
+                "Outdoor Conditions Now"
+                if online
+                else
+                "Outdoor Sensor Not Currently Reporting"
+            )
         )
 
         title.setObjectName(
             "HeroTitle"
         )
 
+
         value = QLabel(
-            format_number(
-                latest_value(
-                    self.rows,
-                    "outdoor_temperature"
-                ),
-                " °C"
+            (
+                format_number(
+                    latest_value(
+                        self.rows,
+                        "outdoor_temperature",
+                    ),
+                    " °C",
+                )
+                if online
+                else
+                "--"
             )
         )
 
@@ -981,22 +1655,47 @@ class EnvironmentalMonitor(
             "HeroValue"
         )
 
-        humidity = QLabel(
-            "SHT31 humidity: "
-            +
-            format_number(
-                latest_value(
-                    self.rows,
-                    "outdoor_humidity"
-                ),
-                " %",
-                0
+
+        if online:
+
+            detail = (
+                "SHT31 humidity: "
+                +
+                format_number(
+                    latest_value(
+                        self.rows,
+                        "outdoor_humidity",
+                    ),
+                    " %",
+                    0,
+                )
             )
+
+
+        else:
+
+            detail = (
+                "Last sensor record: "
+                +
+                (
+                    last_time.strftime(
+                        "%Y-%m-%d %I:%M %p"
+                    )
+                    if last_time
+                    else
+                    "--"
+                )
+            )
+
+
+        detail_label = QLabel(
+            detail
         )
 
-        humidity.setObjectName(
+        detail_label.setObjectName(
             "MutedText"
         )
+
 
         text.addWidget(
             title
@@ -1007,8 +1706,9 @@ class EnvironmentalMonitor(
         )
 
         text.addWidget(
-            humidity
+            detail_label
         )
+
 
         hero_layout.addLayout(
             text
@@ -1016,25 +1716,33 @@ class EnvironmentalMonitor(
 
         hero_layout.addStretch()
 
+
         status = QLabel(
-            "● SENSOR ONLINE"
+            "● "
+            + status_text
         )
 
         status.setObjectName(
-            "OnlineStatus"
+            (
+                "OnlineStatus"
+                if online
+                else
+                "OfflineStatus"
+            )
         )
+
 
         hero_layout.addWidget(
             status
         )
 
+
         layout.addWidget(
             hero
         )
 
-        # ====================================================
+
         # SENSOR CARDS
-        # ====================================================
 
         cards = QGridLayout()
 
@@ -1042,126 +1750,147 @@ class EnvironmentalMonitor(
             14
         )
 
-        cards.addWidget(
-            SensorCard(
+
+        no_recent = (
+            "No recent sensor data"
+        )
+
+
+        values = [
+            (
                 "fa5s.temperature-high",
                 "Indoor Temperature",
-                format_number(
-                    latest_value(
-                        self.rows,
-                        "indoor_temperature"
-                    ),
-                    " °C"
-                ),
+                "indoor_temperature",
+                " °C",
+                1,
                 "SHT31 indoor sensor",
-                "#D86448"
+                "#D86448",
             ),
-            0,
-            0
-        )
-
-        cards.addWidget(
-            SensorCard(
+            (
                 "fa5s.tint",
                 "Indoor Humidity",
-                format_number(
-                    latest_value(
-                        self.rows,
-                        "indoor_humidity"
-                    ),
-                    " %",
-                    0
-                ),
+                "indoor_humidity",
+                " %",
+                0,
                 "Relative humidity",
-                "#357AB7"
+                "#357AB7",
             ),
-            0,
-            1
-        )
-
-        cards.addWidget(
-            SensorCard(
+            (
                 "fa5s.seedling",
                 "Outdoor Temperature",
-                format_number(
-                    latest_value(
-                        self.rows,
-                        "outdoor_temperature"
-                    ),
-                    " °C"
-                ),
+                "outdoor_temperature",
+                " °C",
+                1,
                 "SHT31 outdoor sensor",
-                "#398A60"
+                "#398A60",
             ),
-            0,
-            2
-        )
-
-        cards.addWidget(
-            SensorCard(
+            (
                 "fa5s.water",
                 "Outdoor Humidity",
-                format_number(
-                    latest_value(
-                        self.rows,
-                        "outdoor_humidity"
-                    ),
-                    " %",
-                    0
-                ),
+                "outdoor_humidity",
+                " %",
+                0,
                 "Relative humidity",
-                "#3B7FA6"
+                "#3B7FA6",
             ),
-            0,
-            3
-        )
+        ]
 
-        for column in range(
-            4
+
+        for column, (
+            icon_name,
+            title_text,
+            key,
+            suffix,
+            decimals,
+            subtitle,
+            color,
+
+        ) in enumerate(
+            values
         ):
+
+            cards.addWidget(
+                SensorCard(
+                    icon_name,
+                    title_text,
+                    (
+                        format_number(
+                            latest_value(
+                                self.rows,
+                                key,
+                            ),
+                            suffix,
+                            decimals,
+                        )
+                        if online
+                        else
+                        "--"
+                    ),
+                    (
+                        subtitle
+                        if online
+                        else
+                        no_recent
+                    ),
+                    color,
+                ),
+                0,
+                column,
+            )
+
 
             cards.setColumnStretch(
                 column,
-                1
+                1,
             )
+
 
         layout.addLayout(
             cards
         )
 
-        # ====================================================
+
         # STATUS CARDS
-        # ====================================================
 
         status_row = QHBoxLayout()
+
 
         status_row.addWidget(
             StatCard(
                 "System Status",
-                "Online",
-                "Monitoring active"
+                (
+                    "Online"
+                    if online
+                    else
+                    "Offline / Stale"
+                ),
+                status_detail,
             )
         )
+
 
         status_row.addWidget(
             StatCard(
                 "Recording Interval",
                 f"{DEFAULT_INTERVAL_MINUTES} min",
-                "Current setting"
+                "Current setting",
             )
         )
+
 
         status_row.addWidget(
             StatCard(
                 "Data Source",
                 self.data_source,
-                "Environmental records"
+                "Environmental records",
             )
         )
+
 
         layout.addLayout(
             status_row
         )
+
 
         info = QLabel(
             self.data_message
@@ -1175,11 +1904,13 @@ class EnvironmentalMonitor(
             True
         )
 
+
         layout.addWidget(
             info
         )
 
         layout.addStretch()
+
 
         return page
 
@@ -1189,20 +1920,21 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def create_analytics(
-        self
+        self,
     ):
 
         (
             page,
-            layout
+            layout,
 
         ) = self.page_layout(
             "Analytics",
-            "Easy-to-read environmental statistics"
+            "Easy-to-read environmental statistics",
         )
 
-        # Selector
+
         top = QHBoxLayout()
+
 
         top.addWidget(
             QLabel(
@@ -1210,45 +1942,164 @@ class EnvironmentalMonitor(
             )
         )
 
-        selector = QComboBox()
 
-        selector.addItems(
+        self.analytics_selector = QComboBox()
+
+        self.analytics_selector.addItems(
             [
                 "Today",
                 "Last 7 Days",
-                "Last 30 Days"
+                "Last 30 Days",
             ]
         )
 
+
         top.addWidget(
-            selector
+            self.analytics_selector
         )
 
         top.addStretch()
+
 
         layout.addLayout(
             top
         )
 
-        # Chart
-        layout.addWidget(
+
+        self.analytics_container = QVBoxLayout()
+
+
+        layout.addLayout(
+            self.analytics_container
+        )
+
+
+        self.analytics_selector.currentTextChanged.connect(
+            self.refresh_analytics
+        )
+
+
+        self.refresh_analytics(
+            self.analytics_selector.currentText()
+        )
+
+
+        return page
+
+
+    def clear_layout(
+        self,
+        layout,
+    ):
+
+        while (
+            layout.count()
+        ):
+
+            item = layout.takeAt(
+                0
+            )
+
+
+            if (
+                item.widget()
+                is not None
+            ):
+
+                item.widget().deleteLater()
+
+
+            elif (
+                item.layout()
+                is not None
+            ):
+
+                self.clear_layout(
+                    item.layout()
+                )
+
+
+    def refresh_analytics(
+        self,
+        selected_range,
+    ):
+
+        self.clear_layout(
+            self.analytics_container
+        )
+
+
+        rows = filter_rows(
+            self.rows,
+            selected_range,
+        )
+
+
+        indoor = numeric_values(
+            rows,
+            "indoor_temperature",
+        )
+
+
+        outdoor = numeric_values(
+            rows,
+            "outdoor_temperature",
+        )
+
+
+        humidity = numeric_values(
+            rows,
+            "indoor_humidity",
+        )
+
+
+        if (
+            not indoor
+            and
+            not outdoor
+        ):
+
+            empty = QLabel(
+                f"No sensor data for {selected_range}.\n\n"
+                "The monitoring system has no records "
+                "inside this selected time range."
+            )
+
+
+            empty.setObjectName(
+                "EmptyMessage"
+            )
+
+            empty.setAlignment(
+                Qt.AlignCenter
+            )
+
+            empty.setWordWrap(
+                True
+            )
+
+            empty.setMinimumHeight(
+                330
+            )
+
+
+            self.analytics_container.addWidget(
+                empty
+            )
+
+
+            return
+
+
+        self.analytics_container.addWidget(
             TemperatureBarChart(
-                self.rows
+                rows
             )
         )
 
-        # Stats
-        indoor = get_numeric_values(
-            self.rows,
-            "indoor_temperature"
-        )
-
-        humidity = get_numeric_values(
-            self.rows,
-            "indoor_humidity"
-        )
 
         statistics = QHBoxLayout()
+
 
         statistics.addWidget(
             StatCard(
@@ -1256,11 +2107,13 @@ class EnvironmentalMonitor(
                 (
                     f"{mean(indoor):.1f} °C"
                     if indoor
-                    else "--"
+                    else
+                    "--"
                 ),
-                "Indoor"
+                "Indoor",
             )
         )
+
 
         statistics.addWidget(
             StatCard(
@@ -1268,11 +2121,13 @@ class EnvironmentalMonitor(
                 (
                     f"{max(indoor):.1f} °C"
                     if indoor
-                    else "--"
+                    else
+                    "--"
                 ),
-                "Indoor"
+                "Indoor",
             )
         )
+
 
         statistics.addWidget(
             StatCard(
@@ -1280,11 +2135,13 @@ class EnvironmentalMonitor(
                 (
                     f"{min(indoor):.1f} °C"
                     if indoor
-                    else "--"
+                    else
+                    "--"
                 ),
-                "Indoor"
+                "Indoor",
             )
         )
+
 
         statistics.addWidget(
             StatCard(
@@ -1292,19 +2149,32 @@ class EnvironmentalMonitor(
                 (
                     f"{mean(humidity):.0f} %"
                     if humidity
-                    else "--"
+                    else
+                    "--"
                 ),
-                "Indoor"
+                "Indoor",
             )
         )
 
-        layout.addLayout(
+
+        self.analytics_container.addLayout(
             statistics
         )
 
-        layout.addStretch()
 
-        return page
+        count = QLabel(
+            f"{len(rows)} record(s) "
+            f"found for {selected_range}."
+        )
+
+        count.setObjectName(
+            "MutedText"
+        )
+
+
+        self.analytics_container.addWidget(
+            count
+        )
 
 
     # ========================================================
@@ -1312,120 +2182,221 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def create_history(
-        self
+        self,
     ):
 
         (
             page,
-            layout
+            layout,
 
         ) = self.page_layout(
             "History",
-            "Recent environmental records"
+            "Historical environmental records",
         )
+
+
+        top = QHBoxLayout()
+
+
+        top.addWidget(
+            QLabel(
+                "Time Range:"
+            )
+        )
+
+
+        self.history_selector = QComboBox()
+
+        self.history_selector.addItems(
+            [
+                "Today",
+                "Last 7 Days",
+                "Last 30 Days",
+            ]
+        )
+
+
+        top.addWidget(
+            self.history_selector
+        )
+
+        top.addStretch()
+
+
+        self.history_count = QLabel()
+
+        self.history_count.setObjectName(
+            "MutedText"
+        )
+
+
+        top.addWidget(
+            self.history_count
+        )
+
+
+        layout.addLayout(
+            top
+        )
+
+
+        self.history_message = QLabel()
+
+        self.history_message.setObjectName(
+            "MutedText"
+        )
+
+        self.history_message.setWordWrap(
+            True
+        )
+
+
+        layout.addWidget(
+            self.history_message
+        )
+
+
+        self.history_table = QTableWidget()
+
+        self.history_table.setColumnCount(
+            6
+        )
+
+
+        self.history_table.setHorizontalHeaderLabels(
+            [
+                "Timestamp",
+                "Indoor °C",
+                "Indoor RH",
+                "Outdoor °C",
+                "Outdoor RH",
+                "Status",
+            ]
+        )
+
+
+        self.history_table.verticalHeader().setVisible(
+            False
+        )
+
+        self.history_table.setAlternatingRowColors(
+            True
+        )
+
+
+        self.history_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.Stretch
+        )
+
+
+        layout.addWidget(
+            self.history_table
+        )
+
+
+        self.history_selector.currentTextChanged.connect(
+            self.refresh_history
+        )
+
+
+        self.refresh_history(
+            self.history_selector.currentText()
+        )
+
+
+        return page
+
+
+    def refresh_history(
+        self,
+        selected_range,
+    ):
+
+        rows = filter_rows(
+            self.rows,
+            selected_range,
+        )
+
+
+        self.history_count.setText(
+            f"{len(rows)} record(s)"
+        )
+
+
+        self.history_message.setText(
+            (
+                ""
+                if rows
+                else
+                (
+                    "No environmental records are "
+                    f"available for {selected_range}."
+                )
+            )
+        )
+
 
         display_rows = list(
             reversed(
-                self.rows[
-                    -50:
+                rows[
+                    -100:
                 ]
             )
         )
 
-        keys = [
-            (
-                "timestamp",
-                "Timestamp"
-            ),
-            (
-                "indoor_temperature",
-                "Indoor °C"
-            ),
-            (
-                "indoor_humidity",
-                "Indoor RH"
-            ),
-            (
-                "outdoor_temperature",
-                "Outdoor °C"
-            ),
-            (
-                "outdoor_humidity",
-                "Outdoor RH"
-            ),
-            (
-                "outdoor_status",
-                "Status"
-            ),
-        ]
 
-        table = QTableWidget(
+        self.history_table.setRowCount(
             len(
                 display_rows
-            ),
-            len(
-                keys
             )
         )
 
-        table.setHorizontalHeaderLabels(
-            [
-                label
-                for _,
-                label
-                in keys
-            ]
-        )
 
-        table.verticalHeader().setVisible(
-            False
-        )
+        fields = [
+            "timestamp",
+            "indoor_temperature",
+            "indoor_humidity",
+            "outdoor_temperature",
+            "outdoor_humidity",
+            "outdoor_status",
+        ]
 
-        table.setAlternatingRowColors(
-            True
-        )
 
-        for (
-            row_index,
-            row
-
-        ) in enumerate(
+        for row_index, row in enumerate(
             display_rows
         ):
 
-            for (
-                column_index,
-                (
-                    key,
-                    _
-                )
-
-            ) in enumerate(
-                keys
+            for column_index, key in enumerate(
+                fields
             ):
 
                 value = row.get(
                     key,
-                    ""
+                    "",
                 )
 
-                table.setItem(
+
+                if key == "timestamp":
+
+                    value = format_timestamp(
+                        value
+                    )
+
+
+                if value is None:
+
+                    value = ""
+
+
+                self.history_table.setItem(
                     row_index,
                     column_index,
                     QTableWidgetItem(
-                        str(value)
-                    )
+                        str(
+                            value
+                        )
+                    ),
                 )
-
-        table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.Stretch
-        )
-
-        layout.addWidget(
-            table
-        )
-
-        return page
 
 
     # ========================================================
@@ -1433,23 +2404,25 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def create_weather(
-        self
+        self,
     ):
 
         (
             page,
-            layout
+            layout,
 
         ) = self.page_layout(
             "Local Weather",
-            "Public weather for the monitoring location"
+            "Public weather for the monitoring location",
         )
+
 
         panel = QFrame()
 
         panel.setObjectName(
             "HeroCard"
         )
+
 
         row = QHBoxLayout(
             panel
@@ -1459,26 +2432,30 @@ class EnvironmentalMonitor(
             25,
             25,
             25,
-            25
+            25,
         )
+
 
         icon = QLabel()
 
         icon.setPixmap(
             safe_icon(
                 "fa5s.cloud-sun",
-                color="#DB8D2B"
+                color="#DB8D2B",
             ).pixmap(
                 80,
-                80
+                80,
             )
         )
+
 
         row.addWidget(
             icon
         )
 
+
         text = QVBoxLayout()
+
 
         heading = QLabel(
             "Weather Integration"
@@ -1487,6 +2464,7 @@ class EnvironmentalMonitor(
         heading.setObjectName(
             "HeroTitle"
         )
+
 
         message = QLabel(
             "This page will display public weather "
@@ -1503,6 +2481,7 @@ class EnvironmentalMonitor(
             True
         )
 
+
         text.addWidget(
             heading
         )
@@ -1511,17 +2490,20 @@ class EnvironmentalMonitor(
             message
         )
 
+
         row.addLayout(
             text
         )
 
         row.addStretch()
 
+
         layout.addWidget(
             panel
         )
 
         layout.addStretch()
+
 
         return page
 
@@ -1531,23 +2513,25 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def create_device_setup(
-        self
+        self,
     ):
 
         (
             page,
-            layout
+            layout,
 
         ) = self.page_layout(
             "Device Setup",
-            "Configure ESP32 without opening Arduino code"
+            "Configure ESP32 without opening Arduino code",
         )
+
 
         card = QFrame()
 
         card.setObjectName(
             "FormCard"
         )
+
 
         form = QGridLayout(
             card
@@ -1557,31 +2541,61 @@ class EnvironmentalMonitor(
             25,
             25,
             25,
-            25
+            25,
         )
 
         form.setSpacing(
             15
         )
 
-        # Device selector
+
+        # DEVICE
+
         self.device_selector = QComboBox()
 
         self.device_selector.addItems(
             [
                 "Indoor ESP32",
-                "Outdoor ESP32"
+                "Outdoor ESP32",
             ]
         )
 
-        # Wi-Fi
+
+        # COM PORT
+
+        self.port_selector = QComboBox()
+
+
+        self.refresh_ports_button = QPushButton(
+            "Refresh Ports"
+        )
+
+        self.refresh_ports_button.clicked.connect(
+            self.refresh_serial_ports
+        )
+
+
+        port_row = QHBoxLayout()
+
+        port_row.addWidget(
+            self.port_selector,
+            1,
+        )
+
+        port_row.addWidget(
+            self.refresh_ports_button
+        )
+
+
+        # WI-FI
+
         self.wifi_name = QLineEdit()
 
         self.wifi_name.setPlaceholderText(
             "Type Wi-Fi network name"
         )
 
-        # Password
+
         self.wifi_password = QLineEdit()
 
         self.wifi_password.setPlaceholderText(
@@ -1592,12 +2606,14 @@ class EnvironmentalMonitor(
             QLineEdit.Password
         )
 
-        # Interval
+
+        # INTERVAL
+
         self.interval = QSpinBox()
 
         self.interval.setRange(
             1,
-            1440
+            1440,
         )
 
         self.interval.setValue(
@@ -1608,117 +2624,141 @@ class EnvironmentalMonitor(
             " minutes"
         )
 
+
         form.addWidget(
             QLabel(
                 "Device"
             ),
             0,
-            0
+            0,
         )
 
         form.addWidget(
             self.device_selector,
             0,
-            1
+            1,
         )
+
+
+        form.addWidget(
+            QLabel(
+                "USB / COM Port"
+            ),
+            1,
+            0,
+        )
+
+        form.addLayout(
+            port_row,
+            1,
+            1,
+        )
+
 
         form.addWidget(
             QLabel(
                 "Wi-Fi Name"
             ),
-            1,
-            0
+            2,
+            0,
         )
 
         form.addWidget(
             self.wifi_name,
+            2,
             1,
-            1
         )
+
 
         form.addWidget(
             QLabel(
                 "Wi-Fi Password"
             ),
-            2,
-            0
+            3,
+            0,
         )
 
         form.addWidget(
             self.wifi_password,
-            2,
-            1
+            3,
+            1,
         )
+
 
         form.addWidget(
             QLabel(
                 "Update Interval"
             ),
-            3,
-            0
+            4,
+            0,
         )
 
         form.addWidget(
             self.interval,
-            3,
-            1
+            4,
+            1,
         )
 
-        # Prepare configuration
-        prepare = QPushButton(
+
+        self.configure_button = QPushButton(
             safe_icon(
-                "fa5s.check",
-                color="white"
+                "fa5s.cog",
+                color="white",
             ),
-            "Prepare Configuration"
+            "Configure ESP32",
         )
 
-        prepare.setObjectName(
+        self.configure_button.setObjectName(
             "PrimaryButton"
         )
 
-        prepare.clicked.connect(
-            self.prepare_configuration
+        self.configure_button.clicked.connect(
+            self.configure_selected_esp32
         )
+
 
         form.addWidget(
-            prepare,
-            4,
-            1
-        )
-
-        # Future upload button
-        install = QPushButton(
-            safe_icon(
-                "fa5s.cog",
-                color="#7C8983"
-            ),
-            "Install to ESP32"
-        )
-
-        install.setEnabled(
-            False
-        )
-
-        form.addWidget(
-            install,
+            self.configure_button,
             5,
-            1
+            1,
         )
+
 
         layout.addWidget(
             card
         )
 
+
+        self.device_status_label = QLabel(
+            "Connect an ESP32 using USB "
+            "and click Refresh Ports."
+        )
+
+        self.device_status_label.setObjectName(
+            "MutedText"
+        )
+
+        self.device_status_label.setWordWrap(
+            True
+        )
+
+
+        layout.addWidget(
+            self.device_status_label
+        )
+
+
         explanation = QLabel(
-            "Final client workflow:\n\n"
-            "1. Connect ESP32 using USB.\n"
-            "2. Select Indoor or Outdoor ESP32.\n"
-            "3. Type Wi-Fi name and password.\n"
-            "4. Select the update interval.\n"
-            "5. Click Install.\n\n"
-            "The client will not need Arduino IDE "
-            "or access to the source code."
+            "Client workflow:\n\n"
+            "1. Connect the ESP32 using USB.\n"
+            "2. Click Refresh Ports.\n"
+            "3. Select the COM port.\n"
+            "4. Select Indoor or Outdoor ESP32.\n"
+            "5. Enter the Wi-Fi name and password.\n"
+            "6. Choose the update interval.\n"
+            "7. Click Configure ESP32.\n\n"
+            "The ESP32 stores the settings and "
+            "restarts automatically."
         )
 
         explanation.setObjectName(
@@ -1729,54 +2769,204 @@ class EnvironmentalMonitor(
             True
         )
 
+
         layout.addWidget(
             explanation
         )
 
         layout.addStretch()
 
+
+        self.refresh_serial_ports()
+
+
         return page
 
 
-    # ========================================================
-    # PREPARE CONFIGURATION
-    # ========================================================
-
-    def prepare_configuration(
-        self
+    def refresh_serial_ports(
+        self,
     ):
 
-        wifi = (
-            self.wifi_name
-            .text()
-            .strip()
-        )
+        self.port_selector.clear()
 
-        if not wifi:
 
-            QMessageBox.warning(
-                self,
-                "Wi-Fi Required",
-                "Please enter the Wi-Fi network name."
+        ports = get_serial_ports()
+
+
+        if not ports:
+
+            self.port_selector.addItem(
+                "No serial devices found",
+                None,
+            )
+
+            self.configure_button.setEnabled(
+                False
+            )
+
+            self.device_status_label.setText(
+                "No USB serial device detected. "
+                "Connect the ESP32 and click Refresh Ports."
             )
 
             return
 
-        device = (
-            self.device_selector
-            .currentText()
+
+        for port in ports:
+
+            self.port_selector.addItem(
+                (
+                    f"{port['device']} - "
+                    f"{port['description']}"
+                ),
+                port[
+                    "device"
+                ],
+            )
+
+
+        self.configure_button.setEnabled(
+            True
         )
 
-        QMessageBox.information(
-            self,
-            "Configuration Prepared",
-            f"Device: {device}\n"
-            f"Wi-Fi: {wifi}\n"
-            f"Interval: {self.interval.value()} minutes\n\n"
-            "The software configuration is ready.\n\n"
-            "Actual USB transfer will be connected "
-            "during the ESP32 hardware stage."
+        self.device_status_label.setText(
+            f"{len(ports)} serial device(s) detected."
         )
+
+
+    def configure_selected_esp32(
+        self,
+    ):
+
+        port_name = (
+            self.port_selector.currentData()
+        )
+
+        wifi_name = (
+            self.wifi_name.text().strip()
+        )
+
+        wifi_password = (
+            self.wifi_password.text()
+        )
+
+        interval_minutes = (
+            self.interval.value()
+        )
+
+        device_name = (
+            self.device_selector.currentText()
+        )
+
+
+        if not port_name:
+
+            QMessageBox.warning(
+                self,
+                "ESP32 Not Found",
+                "Connect the ESP32 using USB "
+                "and select its COM port.",
+            )
+
+            return
+
+
+        if not wifi_name:
+
+            QMessageBox.warning(
+                self,
+                "Wi-Fi Required",
+                "Please enter the Wi-Fi network name.",
+            )
+
+            return
+
+
+        confirmation = QMessageBox.question(
+            self,
+            "Configure ESP32",
+            f"Device: {device_name}\n"
+            f"Port: {port_name}\n"
+            f"Wi-Fi: {wifi_name}\n"
+            f"Interval: {interval_minutes} minutes\n\n"
+            "Send these settings to the ESP32?",
+            QMessageBox.Yes
+            |
+            QMessageBox.No,
+        )
+
+
+        if (
+            confirmation
+            != QMessageBox.Yes
+        ):
+
+            return
+
+
+        self.configure_button.setEnabled(
+            False
+        )
+
+        self.configure_button.setText(
+            "Configuring..."
+        )
+
+        self.device_status_label.setText(
+            "Sending configuration to ESP32..."
+        )
+
+
+        QApplication.processEvents()
+
+
+        success, message = (
+            configure_esp32_over_usb(
+                port_name,
+                wifi_name,
+                wifi_password,
+                interval_minutes,
+            )
+        )
+
+
+        self.configure_button.setEnabled(
+            True
+        )
+
+        self.configure_button.setText(
+            "Configure ESP32"
+        )
+
+
+        if success:
+
+            self.device_status_label.setText(
+                "Configuration saved successfully."
+            )
+
+            self.wifi_password.clear()
+
+
+            QMessageBox.information(
+                self,
+                "ESP32 Configured",
+                message,
+            )
+
+
+        else:
+
+            self.device_status_label.setText(
+                "Configuration failed."
+            )
+
+
+            QMessageBox.critical(
+                self,
+                "Configuration Failed",
+                message,
+            )
 
 
     # ========================================================
@@ -1784,7 +2974,7 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def start_clock(
-        self
+        self,
     ):
 
         self.timer = QTimer(
@@ -1803,13 +2993,11 @@ class EnvironmentalMonitor(
 
 
     def update_clock(
-        self
+        self,
     ):
 
-        now = datetime.now()
-
         self.clock_label.setText(
-            now.strftime(
+            datetime.now().strftime(
                 "%I:%M:%S %p\n"
                 "%A, %B %d, %Y"
             )
@@ -1821,12 +3009,11 @@ class EnvironmentalMonitor(
     # ========================================================
 
     def apply_style(
-        self
+        self,
     ):
 
         self.setStyleSheet(
             """
-
             QMainWindow {
                 background: #F3F6F4;
             }
@@ -1836,10 +3023,6 @@ class EnvironmentalMonitor(
                 font-size: 14px;
                 color: #1D2B25;
             }
-
-            /* ----------------------------------------------
-               SIDEBAR
-            ---------------------------------------------- */
 
             #Sidebar {
                 background: #173D32;
@@ -1860,13 +3043,9 @@ class EnvironmentalMonitor(
                 background: transparent;
                 color: #D7E7DF;
                 border: none;
-
                 text-align: left;
-
                 padding: 12px;
-
                 border-radius: 9px;
-
                 font-weight: 600;
             }
 
@@ -1878,10 +3057,6 @@ class EnvironmentalMonitor(
                 background: #E7F2ED;
                 color: #173D32;
             }
-
-            /* ----------------------------------------------
-               HEADER
-            ---------------------------------------------- */
 
             #SiteName {
                 font-size: 18px;
@@ -1908,19 +3083,12 @@ class EnvironmentalMonitor(
                 font-size: 11px;
             }
 
-            /* ----------------------------------------------
-               CARDS
-            ---------------------------------------------- */
-
             #HeroCard,
             #SensorCard,
             #StatCard,
             #FormCard {
-
                 background: white;
-
                 border: 1px solid #E0E8E4;
-
                 border-radius: 14px;
             }
 
@@ -1953,65 +3121,56 @@ class EnvironmentalMonitor(
             }
 
             #OnlineStatus {
-
                 background: #E5F5EB;
-
                 color: #177244;
-
                 border-radius: 10px;
-
                 padding: 7px 12px;
-
                 font-weight: 700;
             }
 
-            /* ----------------------------------------------
-               INPUTS
-            ---------------------------------------------- */
+            #OfflineStatus {
+                background: #FFF1E6;
+                color: #B45309;
+                border-radius: 10px;
+                padding: 7px 12px;
+                font-weight: 700;
+            }
+
+            #EmptyMessage {
+                background: white;
+                color: #6D7E77;
+                border: 1px solid #E0E8E4;
+                border-radius: 14px;
+                padding: 30px;
+                font-size: 15px;
+            }
 
             QLineEdit,
             QComboBox,
             QSpinBox {
-
                 min-height: 38px;
-
                 background: white;
-
                 border: 1px solid #CAD7D1;
-
                 border-radius: 8px;
-
                 padding: 0 10px;
             }
 
             QLineEdit:focus,
             QComboBox:focus,
             QSpinBox:focus {
-
                 border: 1px solid #256D4A;
             }
 
-            /* ----------------------------------------------
-               BUTTONS
-            ---------------------------------------------- */
-
             QPushButton {
-
                 min-height: 38px;
-
                 border-radius: 8px;
-
                 padding: 0 15px;
-
                 font-weight: 700;
             }
 
             #PrimaryButton {
-
                 background: #256D4A;
-
                 color: white;
-
                 border: none;
             }
 
@@ -2020,40 +3179,24 @@ class EnvironmentalMonitor(
             }
 
             QPushButton:disabled {
-
                 background: #E2E7E5;
-
                 color: #89958F;
             }
 
-            /* ----------------------------------------------
-               TABLE
-            ---------------------------------------------- */
-
             QTableWidget {
-
                 background: white;
-
                 border: 1px solid #E0E8E4;
-
                 gridline-color: #EDF1EF;
-
                 alternate-background-color: #F7F9F8;
             }
 
             QHeaderView::section {
-
                 background: #EDF4F0;
-
                 color: #314A40;
-
                 border: none;
-
                 padding: 9px;
-
                 font-weight: 700;
             }
-
             """
         )
 
@@ -2064,13 +3207,30 @@ class EnvironmentalMonitor(
 
 if __name__ == "__main__":
 
+    print(
+        "Starting Environmental Monitor from:"
+    )
+
+    print(
+        Path(
+            __file__
+        ).resolve()
+    )
+
+    print(
+        f"Client application version: {APP_VERSION}"
+    )
+
+
     app = QApplication(
         sys.argv
     )
 
+
     window = EnvironmentalMonitor()
 
     window.show()
+
 
     sys.exit(
         app.exec()
