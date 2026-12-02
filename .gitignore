@@ -4,3 +4,9 @@ secrets.h
 .env
 build/
 .vscode/
+# Python cache
+__pycache__/
+*.pyc
+
+# Local unrelated app
+ktop-app/
