@@ -18,7 +18,6 @@ export default function Sidebar() {
     <aside className="sidebar">
       <div className="brand">
         <div className="brand-icon">🌿</div>
-
         <div>
           <strong>ENVIRONMENT</strong>
           <br />
@@ -28,13 +27,22 @@ export default function Sidebar() {
 
       <nav>
         {navigation.map((item) => {
-          const active = pathname === item.href;
+          const active =
+            item.href === "/"
+              ? pathname === "/"
+              : pathname === item.href ||
+                pathname.startsWith(item.href + "/");
 
           return (
             <Link
               key={item.href}
               href={item.href}
-              className={active ? "nav-active" : ""}
+              className={active ? "nav-active" : "nav-inactive"}
+              aria-current={active ? "page" : undefined}
+              style={{
+                backgroundColor: active ? "#eaf2ed" : "transparent",
+                color: active ? "#203a2e" : "#eaf2ed",
+              }}
             >
               {item.name}
             </Link>
